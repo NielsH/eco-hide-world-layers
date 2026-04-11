@@ -1,5 +1,6 @@
 namespace Eco.Mods.HideWorldLayers
 {
+    using System;
     using System.Collections.Generic;
     using System.ComponentModel;
     using System.Reflection;
@@ -7,6 +8,7 @@ namespace Eco.Mods.HideWorldLayers
     using Eco.Core.Plugins.Interfaces;
     using Eco.Core.Systems;
     using Eco.Core.Utils;
+    using Eco.Core.Utils.Threading;
     using Eco.Gameplay.Civics;
     using Eco.Gameplay.Components;
     using Eco.Gameplay.InfluenceObjects;
@@ -41,8 +43,15 @@ namespace Eco.Mods.HideWorldLayers
         //Shared empty dictionary instance. Reusing the same reference prevents infinite PropertyChanged loops.
         static readonly Dictionary<int, MapEntry> EmptyEntries = new();
 
-        //Cached reference to the private items dictionary inside DeltaControllerHashSet, obtained via reflection once.
+        //Cached references obtained via reflection once from DeltaControllerHashSet internals.
         Dictionary<MinimapObject, uint> minimapItems;
+        object minimapItemsLock;
+
+        //Reflection accessor for Deed.minimapObject (private field).
+        FieldInfo deedMinimapField;
+
+        //Periodic worker that removes minimap objects that were re-added between event-driven sweeps.
+        IntervalActionWorker hideWorker;
 
         public void Initialize(TimedTask timer)
         {
@@ -84,27 +93,49 @@ namespace Eco.Mods.HideWorldLayers
 
             //--- Minimap objects (world objects, deeds, settlements, players, trees) ---
             this.CacheMinimapItems();
-            this.HideAllMinimapObjects();
-            WorldObjectManager.WorldObjectAddedEvent.Add((_, _) => this.HideAllMinimapObjects());
-            UserManager.OnUserLoggedIn.Add(_ => this.HideAllMinimapObjects());
+            this.RemoveAllMinimapObjects();
+            WorldObjectManager.WorldObjectAddedEvent.Add((_, _) => this.RemoveAllMinimapObjects());
+            UserManager.OnUserLoggedIn.Add(_ => this.RemoveAllMinimapObjects());
+
+            //--- Deed minimap objects (deeds re-add themselves when plots/ownership change via UpdateCenterPos) ---
+            this.deedMinimapField = typeof(Deed).GetField("minimapObject", BindingFlags.NonPublic | BindingFlags.Instance);
+            Registrars.Get<Deed>().Callbacks.OnAdd.Add((_, obj) => this.RemoveDeedMinimapObject((Deed)obj));
+
+            //--- Periodic sweep to remove any minimap objects re-added between event-driven hooks ---
+            this.hideWorker = PeriodicWorkerFactory.CreateWithInterval(TimeSpan.FromSeconds(1), this.RemoveAllMinimapObjects);
+            this.hideWorker.Start(ThreadPriorityTaskFactory.BelowNormal);
         }
 
-        //Use reflection once to grab the private items dictionary from DeltaControllerHashSet.
+        //Use reflection once to grab the private items dictionary and its lock from DeltaControllerHashSet.
         void CacheMinimapItems()
         {
-            var field = MinimapManager.Obj.DeltaHashSetObjects
-                .GetType()
-                .GetField("items", BindingFlags.NonPublic | BindingFlags.Instance);
-            this.minimapItems = (Dictionary<MinimapObject, uint>)field.GetValue(MinimapManager.Obj.DeltaHashSetObjects);
+            var hashSet = MinimapManager.Obj.DeltaHashSetObjects;
+            var type    = hashSet.GetType();
+            this.minimapItems     = (Dictionary<MinimapObject, uint>)type.GetField("items",    BindingFlags.NonPublic | BindingFlags.Instance).GetValue(hashSet);
+            this.minimapItemsLock = type.GetField("dataLock", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(hashSet);
         }
 
-        //Iterate all minimap objects and hide any that are still visible.
-        void HideAllMinimapObjects()
+        //Remove a specific deed's minimap object from the delta hash set so it never reaches the client.
+        void RemoveDeedMinimapObject(Deed deed)
+        {
+            if (this.deedMinimapField?.GetValue(deed) is MinimapObject minimapObj)
+                MinimapManager.Obj.DeltaHashSetObjects.Remove(minimapObj);
+        }
+
+        //Remove ALL minimap objects from the delta hash set. Uses a snapshot to avoid holding
+        //the internal lock during Remove calls (which acquire the same lock).
+        void RemoveAllMinimapObjects()
         {
             if (this.minimapItems == null) return;
-            foreach (var obj in this.minimapItems.Keys)
-                if (obj.IsVisibleOnMinimap)
-                    obj.IsVisibleOnMinimap = false;
+            MinimapObject[] snapshot;
+            lock (this.minimapItemsLock)
+            {
+                if (this.minimapItems.Count == 0) return;
+                snapshot = new MinimapObject[this.minimapItems.Count];
+                this.minimapItems.Keys.CopyTo(snapshot, 0);
+            }
+            foreach (var obj in snapshot)
+                MinimapManager.Obj.DeltaHashSetObjects.Remove(obj);
         }
 
         //Clear both map entries (colors) and the map data (plot assignments) for an influence map.
