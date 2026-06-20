@@ -2,8 +2,10 @@ namespace Eco.Mods.HideWorldLayers
 {
     using System;
     using System.Collections.Generic;
+    using System.Linq;
     using System.ComponentModel;
     using System.Reflection;
+    using Eco.Core.Controller;
     using Eco.Core.Plugins;
     using Eco.Core.Plugins.Interfaces;
     using Eco.Core.Systems;
@@ -172,10 +174,42 @@ namespace Eco.Mods.HideWorldLayers
 
         void HookUserMarkers(User user)
         {
-            foreach (var marker in user.Markers.List)
-                marker.IsVisibleOnMinimap = false;
-            user.Markers.List.Callbacks.OnAdd.Add(this.OnMarkerAdded);
+            this.SuppressUserMarkers(user);
+            user.Markers.List.Callbacks.OnAdd.Add((_, obj) =>
+            {
+                if (obj is not WorldMarker marker) return;
+                if (IsPlayerDroppedMarker(marker))                    user.Markers.Remove(marker);
+                else if (this.HideSystemMarker(user.Markers, marker)) user.Markers.Changed(nameof(WorldMarkerManager.DisabledMarkers));
+            });
         }
+
+        //Delete player-dropped navigation markers and hide auto-generated ones (work orders, contracts) from
+        //both minimap and world. Runs on hook and from the periodic worker, so a marker a player re-enables
+        //via the markers panel gets suppressed again within a second.
+        void SuppressUserMarkers(User user)
+        {
+            user.Markers.RemoveAll(IsPlayerDroppedMarker);
+            var changed = false;
+            foreach (var marker in user.Markers.List.ToList())
+                changed |= this.HideSystemMarker(user.Markers, marker);
+            if (changed) user.Markers.Changed(nameof(WorldMarkerManager.DisabledMarkers));
+        }
+
+        //Hide an auto-generated marker from the minimap and the 3D world. Returns true if newly disabled.
+        //The in-world arrow is gated client-side by the owner's DisabledMarkers set
+        //(WorldMarker.UpdateMarker -> MarkerEnabledInHierarchy); IsVisibleOnMinimap only affects the minimap.
+        bool HideSystemMarker(WorldMarkerManager markers, WorldMarker marker)
+        {
+            marker.IsVisibleOnMinimap = false;
+            if (markers.DisabledMarkers.Contains(marker)) return false;
+            markers.DisabledMarkers.Add(marker);
+            return true;
+        }
+
+        //A marker the player created by dropping a waypoint or clicking a coordinate link: no folder, and not
+        //an auto-generated group/tutorial marker. These are the ones that would reveal navigable locations.
+        static bool IsPlayerDroppedMarker(WorldMarker marker) =>
+            string.IsNullOrEmpty(marker.UserDefinedFolderStructure) && !marker.GroupComposedWorldMarker && !marker.IsTutorialMarker;
 
         void HookSettlementMarkers(Settlement settlement)
         {
@@ -224,6 +258,10 @@ namespace Eco.Mods.HideWorldLayers
         {
             this.RemoveAllMinimapObjects();
             this.HideVisibleLayers();
+            //Re-suppress markers: delete any newly dropped player markers and re-hide any auto-generated
+            //marker a player re-enabled via the markers panel since the last sweep.
+            foreach (var user in UserManager.Users)
+                this.SuppressUserMarkers(user);
         }
 
         public string GetStatus()  => "All map overlays hidden";
