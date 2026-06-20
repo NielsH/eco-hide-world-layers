@@ -58,7 +58,12 @@ namespace Eco.Mods.HideWorldLayers
             //--- World layers ---
             this.HideAllLayers();
             WorldLayerManager.Obj.OnInited.Add(this.HideAllLayers);
-            DiscoveryManager.NewItemsDiscoveredEvent.Add(this.HideAllLayers);
+            // NOTE: Do NOT hook DiscoveryManager.NewItemsDiscoveredEvent here.
+            // That event fires on every player skill level-up, which would call HideAllLayers()
+            // dozens of times per hour. Each call fires Changed(VisibleLayers) for every layer —
+            // generating ~50 network notifications per skill-up and drowning clients in traffic.
+            // The periodic hideWorker below handles the one layer that fights back (Oilfield)
+            // efficiently: at most one Changed(VisibleLayers) notification per second.
 
             //--- Property overlay ---
             PropertyManager.Obj.MapEntries = EmptyEntries;
@@ -101,8 +106,12 @@ namespace Eco.Mods.HideWorldLayers
             this.deedMinimapField = typeof(Deed).GetField("minimapObject", BindingFlags.NonPublic | BindingFlags.Instance);
             Registrars.Get<Deed>().Callbacks.OnAdd.Add((_, obj) => this.RemoveDeedMinimapObject((Deed)obj));
 
-            //--- Periodic sweep to remove any minimap objects re-added between event-driven hooks ---
-            this.hideWorker = PeriodicWorkerFactory.CreateWithInterval(TimeSpan.FromSeconds(1), this.RemoveAllMinimapObjects);
+            //--- Periodic sweep: remove minimap objects AND re-hide any layer that became visible ---
+            //The Oilfield layer has its own DiscoveryManager hook that re-enables itself each time
+            //NewItemsDiscoveredEvent fires after OilDrillingSkill is discovered. HideVisibleLayers()
+            //catches that within one second using at most one Changed(VisibleLayers) notification,
+            //versus the ~50-per-skill-up flood the old DiscoveryManager hook caused.
+            this.hideWorker = PeriodicWorkerFactory.CreateWithInterval(TimeSpan.FromSeconds(1), this.PeriodicHide);
             this.hideWorker.Start(ThreadPriorityTaskFactory.BelowNormal);
         }
 
@@ -181,11 +190,40 @@ namespace Eco.Mods.HideWorldLayers
                 PropertyManager.Obj.MapEntries = EmptyEntries;
         }
 
+        //Hide all layers from VisibleLayers EXCEPT GroundPollutionSpread.
+        //GroundPollutionSpread must stay visible so the client can request its Map data
+        //for 3D water clarity rendering. Without it the client defaults to a "fully
+        //polluted" state and renders water murky from the moment players connect.
+        //This is safe for the roleplay goal: on a clean server GroundPollutionSpread
+        //is always 0 everywhere (TailingsPollutionPuller resets it to 0 every tick
+        //when no tailings exist), so a player opening it on the map sees a uniform
+        //0% overlay that reveals no geographic information.
         void HideAllLayers()
         {
             var manager = WorldLayerManager.Obj;
             foreach (var layer in manager.Layers)
+            {
+                if (layer.Name == LayerNames.GroundPollutionSpread) continue;
                 manager.UpdateLayerVisibility(layer, false);
+            }
+        }
+
+        //Re-hide only layers that have become visible since the last sweep, skipping
+        //GroundPollutionSpread which must stay visible for correct water rendering.
+        //Checking IsVisible before calling UpdateLayerVisibility avoids unnecessary
+        //Changed(VisibleLayers) notifications for layers that are already hidden.
+        void HideVisibleLayers()
+        {
+            var manager = WorldLayerManager.Obj;
+            foreach (var layer in manager.Layers)
+                if (layer.IsVisible && layer.Name != LayerNames.GroundPollutionSpread)
+                    manager.UpdateLayerVisibility(layer, false);
+        }
+
+        void PeriodicHide()
+        {
+            this.RemoveAllMinimapObjects();
+            this.HideVisibleLayers();
         }
 
         public string GetStatus()  => "All map overlays hidden";
