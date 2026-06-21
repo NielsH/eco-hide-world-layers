@@ -20,6 +20,7 @@ namespace Eco.Mods.HideWorldLayers
     using Eco.Gameplay.Players;
     using Eco.Gameplay.Property;
     using Eco.Gameplay.Settlements;
+    using Eco.Gameplay.Settlements.Internal.ChangeDetection.SettlementBuilders;
     using Eco.Gameplay.UI.WorldMarker;
     using Eco.Shared.Gameplay;
     using Eco.Shared.Items;
@@ -34,7 +35,7 @@ namespace Eco.Mods.HideWorldLayers
         public static ModRegistration Register() => new()
         {
             ModName         = "HideWorldLayers",
-            ModDescription  = "Hides all World Layers, Property, Settlements, World Markers, Objects, and influence circles from the map.",
+            ModDescription  = "Hides all World Layers, Property, Settlements, World Markers, Objects, and influence circles from the map. Toggle the overlays with /layers show and /layers hide.",
             ModDisplayName  = "Hide World Layers"
         };
     }
@@ -45,6 +46,16 @@ namespace Eco.Mods.HideWorldLayers
         //Shared empty dictionary instance. Reusing the same reference prevents infinite PropertyChanged loops.
         static readonly Dictionary<int, MapEntry> EmptyEntries = new();
 
+        //Current overlay state. Starts hidden and is never persisted, so a server restart always begins hidden again.
+        //Volatile because event handlers read it off other threads without taking stateLock.
+        volatile bool hidden = true;
+
+        //Serialises the show/hide transition against the periodic sweep so they don't fight over the same state.
+        readonly object stateLock = new();
+
+        //Layers that were visible by default before we first hid them. /layers show restores exactly this set.
+        HashSet<string> originallyVisibleLayers = new();
+
         //Cached references obtained via reflection once from DeltaControllerHashSet internals.
         Dictionary<MinimapObject, uint> minimapItems;
         object minimapItemsLock;
@@ -52,14 +63,20 @@ namespace Eco.Mods.HideWorldLayers
         //Reflection accessor for Deed.minimapObject (private field).
         FieldInfo deedMinimapField;
 
+        //Reflection accessor for PropertyManager.BuildMapEntries (private), used to rebuild the property legend on show.
+        MethodInfo? propBuildMapEntries;
+
         //Periodic worker that removes minimap objects that were re-added between event-driven sweeps.
         IntervalActionWorker hideWorker;
 
         public void Initialize(TimedTask timer)
         {
+            //Capture the default-visible layer set before we hide anything, so /layers show can restore it exactly.
+            this.originallyVisibleLayers = WorldLayerManager.Obj.Layers.Where(l => l.IsVisible).Select(l => l.Name).ToHashSet();
+
             //--- World layers ---
-            this.HideAllLayers();
-            WorldLayerManager.Obj.OnInited.Add(this.HideAllLayers);
+            //Re-hide whenever the layer set re-inits (world load/regen), but only while hidden.
+            WorldLayerManager.Obj.OnInited.Add(() => { if (this.hidden) this.HideAllLayers(); });
             // NOTE: Do NOT hook DiscoveryManager.NewItemsDiscoveredEvent here.
             // That event fires on every player skill level-up, which would call HideAllLayers()
             // dozens of times per hour. Each call fires Changed(VisibleLayers) for every layer —
@@ -68,24 +85,21 @@ namespace Eco.Mods.HideWorldLayers
             // efficiently: at most one Changed(VisibleLayers) notification per second.
 
             //--- Property overlay ---
-            PropertyManager.Obj.MapEntries = EmptyEntries;
             PropertyManager.Obj.PropertyChanged += this.OnPropertyChanged;
+            this.propBuildMapEntries = typeof(PropertyManager).GetMethod("BuildMapEntries", BindingFlags.NonPublic | BindingFlags.Instance);
 
             //--- Settlement / town influence overlays and radius circles ---
             foreach (var type in SettlementType.All)
             {
                 var map = InfluenceManager.Obj.GetMap(type);
                 if (map == null) continue;
-                this.ClearInfluenceMap(map);
-                map.Influencers.Callbacks.OnChanged.Add(() => this.ClearInfluenceMap(map));
+                map.Influencers.Callbacks.OnChanged.Add(() => { if (this.hidden) this.ClearInfluenceMap(map); });
             }
             //Re-clear influence maps after every rebuild (the callback above only fires when the influencer list changes,
             //but the map data can be rebuilt with the same influencers when deeds change).
-            SettlementManager.Obj.SettlementInfluenceChangedEvent.Add(_ => this.ClearAllInfluenceMaps());
+            SettlementManager.Obj.SettlementInfluenceChangedEvent.Add(_ => { if (this.hidden) this.ClearAllInfluenceMaps(); });
 
             //--- World markers (global) ---
-            foreach (var marker in CivicsData.Obj.GlobalMarkerList)
-                marker.IsVisibleOnMinimap = false;
             CivicsData.Obj.GlobalMarkerList.Callbacks.OnAdd.Add(this.OnMarkerAdded);
 
             //--- World markers (per-user, existing + future logins) ---
@@ -99,22 +113,65 @@ namespace Eco.Mods.HideWorldLayers
             Registrars.Get<Settlement>().Callbacks.OnAdd.Add((_, s) => this.HookSettlementMarkers((Settlement)s));
 
             //--- Minimap objects (world objects, deeds, settlements, players, trees) ---
+            //These stay hidden at all times and are NOT affected by the show/hide toggle: restoring them would mean
+            //re-registering every live producer (including every tree) via reflection, which isn't worth the cost/risk.
             this.CacheMinimapItems();
+            this.deedMinimapField = typeof(Deed).GetField("minimapObject", BindingFlags.NonPublic | BindingFlags.Instance);
             this.RemoveAllMinimapObjects();
             WorldObjectManager.WorldObjectAddedEvent.Add((_, _) => this.RemoveAllMinimapObjects());
             UserManager.OnUserLoggedIn.Add(_ => this.RemoveAllMinimapObjects());
-
-            //--- Deed minimap objects (deeds re-add themselves when plots/ownership change via UpdateCenterPos) ---
-            this.deedMinimapField = typeof(Deed).GetField("minimapObject", BindingFlags.NonPublic | BindingFlags.Instance);
+            //Deeds re-add themselves when plots/ownership change via UpdateCenterPos.
             Registrars.Get<Deed>().Callbacks.OnAdd.Add((_, obj) => this.RemoveDeedMinimapObject((Deed)obj));
 
-            //--- Periodic sweep: remove minimap objects AND re-hide any layer that became visible ---
+            //Apply the initial hidden state for overlays and markers.
+            this.ApplyHide();
+
+            //--- Periodic sweep: remove minimap objects AND (while hidden) re-hide layers/markers that came back ---
             //The Oilfield layer has its own DiscoveryManager hook that re-enables itself each time
             //NewItemsDiscoveredEvent fires after OilDrillingSkill is discovered. HideVisibleLayers()
             //catches that within one second using at most one Changed(VisibleLayers) notification,
             //versus the ~50-per-skill-up flood the old DiscoveryManager hook caused.
             this.hideWorker = PeriodicWorkerFactory.CreateWithInterval(TimeSpan.FromSeconds(1), this.PeriodicHide);
             this.hideWorker.Start(ThreadPriorityTaskFactory.BelowNormal);
+        }
+
+        public bool Hidden => this.hidden;
+
+        //Hide all map overlays and markers for everyone. Returns false if already hidden.
+        public bool Hide()
+        {
+            lock (this.stateLock)
+            {
+                if (this.hidden) return false;
+                this.hidden = true;
+                this.ApplyHide();
+                return true;
+            }
+        }
+
+        //Restore all map overlays and markers for everyone. Minimap object icons stay hidden.
+        //Not persisted: the server starts hidden again after a restart. Returns false if already shown.
+        public bool Show()
+        {
+            lock (this.stateLock)
+            {
+                if (!this.hidden) return false;
+                this.hidden = false;
+                this.RestoreLayers();
+                this.propBuildMapEntries?.Invoke(PropertyManager.Obj, null);            //rebuild the property legend from current deeds
+                InfluenceBuilder.UpdateInfluenceMapsAndNotify(SettlementUtils.AllTypes()); //recompute the -1-filled influence maps
+                this.RestoreAllMarkers();
+                return true;
+            }
+        }
+
+        //Apply overlay + marker suppression. Unconditional, used for both the initial hide and the /layers hide command.
+        void ApplyHide()
+        {
+            this.HideAllLayers();
+            PropertyManager.Obj.MapEntries = EmptyEntries;
+            this.ClearAllInfluenceMaps();
+            this.SuppressAllMarkers();
         }
 
         //Use reflection once to grab the private items dictionary and its lock from DeltaControllerHashSet.
@@ -166,18 +223,50 @@ namespace Eco.Mods.HideWorldLayers
             }
         }
 
+        //Restore every default-visible layer that we hid. GroundPollutionSpread is always visible and is skipped.
+        void RestoreLayers()
+        {
+            var manager = WorldLayerManager.Obj;
+            foreach (var layer in manager.Layers)
+                if (this.originallyVisibleLayers.Contains(layer.Name) && !layer.IsVisible)
+                    manager.UpdateLayerVisibility(layer, true);
+        }
+
+        //Disable every marker (global, settlement, per-user) on the minimap and, for user markers, the 3D world.
+        void SuppressAllMarkers()
+        {
+            foreach (var marker in CivicsData.Obj.GlobalMarkerList) marker.IsVisibleOnMinimap = false;
+            foreach (var settlement in Registrars.Get<Settlement>())
+                foreach (var marker in settlement.Markers) marker.IsVisibleOnMinimap = false;
+            foreach (var user in UserManager.Users) this.SuppressUserMarkers(user);
+        }
+
+        //Re-enable every marker on the minimap and clear each user's disabled-marker set (which gates the in-world arrow).
+        //Player-dropped markers that were deleted while hidden are gone for good; only auto-generated markers come back.
+        void RestoreAllMarkers()
+        {
+            foreach (var marker in CivicsData.Obj.GlobalMarkerList) marker.IsVisibleOnMinimap = true;
+            foreach (var settlement in Registrars.Get<Settlement>())
+                foreach (var marker in settlement.Markers) marker.IsVisibleOnMinimap = true;
+            foreach (var user in UserManager.Users)
+            {
+                foreach (var marker in user.Markers.List) marker.IsVisibleOnMinimap = true;
+                user.Markers.EnableAllMarkers(true);
+            }
+        }
+
         void OnMarkerAdded(INetObject _, object obj)
         {
-            if (obj is WorldMarker marker)
+            if (this.hidden && obj is WorldMarker marker)
                 marker.IsVisibleOnMinimap = false;
         }
 
         void HookUserMarkers(User user)
         {
-            this.SuppressUserMarkers(user);
+            if (this.hidden) this.SuppressUserMarkers(user);
             user.Markers.List.Callbacks.OnAdd.Add((_, obj) =>
             {
-                if (obj is not WorldMarker marker) return;
+                if (!this.hidden || obj is not WorldMarker marker)   return;
                 if (IsPlayerDroppedMarker(marker))                    user.Markers.Remove(marker);
                 else if (this.HideSystemMarker(user.Markers, marker)) user.Markers.Changed(nameof(WorldMarkerManager.DisabledMarkers));
             });
@@ -213,14 +302,14 @@ namespace Eco.Mods.HideWorldLayers
 
         void HookSettlementMarkers(Settlement settlement)
         {
-            foreach (var marker in settlement.Markers)
-                marker.IsVisibleOnMinimap = false;
+            if (this.hidden)
+                foreach (var marker in settlement.Markers) marker.IsVisibleOnMinimap = false;
             settlement.Markers.Callbacks.OnAdd.Add(this.OnMarkerAdded);
         }
 
         void OnPropertyChanged(object sender, PropertyChangedEventArgs args)
         {
-            if (args.PropertyName == nameof(PropertyManager.MapEntries))
+            if (this.hidden && args.PropertyName == nameof(PropertyManager.MapEntries))
                 PropertyManager.Obj.MapEntries = EmptyEntries;
         }
 
@@ -256,15 +345,19 @@ namespace Eco.Mods.HideWorldLayers
 
         void PeriodicHide()
         {
-            this.RemoveAllMinimapObjects();
-            this.HideVisibleLayers();
-            //Re-suppress markers: delete any newly dropped player markers and re-hide any auto-generated
-            //marker a player re-enabled via the markers panel since the last sweep.
-            foreach (var user in UserManager.Users)
-                this.SuppressUserMarkers(user);
+            this.RemoveAllMinimapObjects(); //minimap object icons stay hidden regardless of the toggle
+            lock (this.stateLock)
+            {
+                if (!this.hidden) return;
+                this.HideVisibleLayers();
+                //Re-suppress markers: delete any newly dropped player markers and re-hide any auto-generated
+                //marker a player re-enabled via the markers panel since the last sweep.
+                foreach (var user in UserManager.Users)
+                    this.SuppressUserMarkers(user);
+            }
         }
 
-        public string GetStatus()  => "All map overlays hidden";
+        public string GetStatus()  => this.hidden ? "Map overlays hidden" : "Map overlays visible";
         public string GetCategory() => Localizer.DoStr("Mods");
     }
 }
