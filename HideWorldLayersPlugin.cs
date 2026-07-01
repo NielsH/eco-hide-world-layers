@@ -206,11 +206,12 @@ namespace Eco.Mods.HideWorldLayers
                 MinimapManager.Obj.DeltaHashSetObjects.Remove(obj);
         }
 
-        //Clear both map entries (colors) and the map data (plot assignments) for an influence map.
+        //Hide the overlay by emptying the legend only: with no MapEntries the client renders every plot as
+        //Color.ClearBlack (IOverlay.ColorAtPos), so nothing shows. We must NOT zero map.Map - it's the authoritative
+        //plot->settlement ownership Settlement.Influences() reads, and wiping it disconnects civic jurisdiction.
         void ClearInfluenceMap(InfluenceMap map)
         {
             map.MapEntries = EmptyEntries;
-            map.Map?.Fill(-1);
         }
 
         //Re-clear every influence map across all settlement types.
